@@ -1,0 +1,34 @@
+#include "sc_route.h"
+#include "sc_control.h"
+#include "sc_serial.h"
+#include <assert.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+static void frame(unsigned flags){
+    unsigned j,i; uint8_t b[25]={0}; b[0]=15;b[23]=flags;
+    for(i=0;i<6;i++)for(j=0;j<11;j++)if(((992+i*10)>>j)&1)b[1+(i*11+j)/8]|=1<<((i*11+j)%8);
+    static unsigned tick=10000;for(i=0;i<25;i++)sc_sbus_byte(b[i],tick+i*120,tick/1000);tick+=10000;
+}
+static void nmea(const char *body){
+    unsigned char x=0;char s[128];unsigned i;
+    for(i=0;body[i];i++)x^=body[i];
+    sprintf(s,"$%s*%02X\r\n",body,x);
+    for(i=0;s[i];i++)sc_gps_byte(s[i]);
+    sc_gps_process(100);
+}
+int main(void){
+    ScRoute r; ScFollower f; ScPose pose; float steer,throttle;
+    sc_route_reset(&r);assert(sc_route_point(&r,0,0,0)==1);assert(sc_route_point(&r,0.05,0,0.1)==0);
+    assert(sc_route_point(&r,1,0,0.1)==1);assert(sc_route_insert(&r,0));assert(r.count==3);assert(fabsf(r.p[1].x-.5f)<1e-6);
+    assert(sc_route_move(&r,1,0,.05));assert(sc_route_delete(&r,1));assert(r.count==2);
+    sc_route_seal(&r,3);assert(sc_route_valid(&r));r.p[1].x=1.5;assert(!sc_route_valid(&r));r.p[1].x=1;
+    sc_pose_reset(&pose);sc_pose_step(&pose,0,.02,.02);assert(fabsf(pose.x-.02f)<1e-5);
+    pose.speed=0;sc_follow_begin(&f);assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==1);assert(throttle>0&&fabsf(steer)<.01);
+    pose.x=1;assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==0);assert(throttle==0);
+    sc_follow_begin(&f);pose.x=0;pose.y=1;assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==-1);
+    frame(0);assert(sc_rc_snapshot().valid&&sc_rc_snapshot().ch[5]==1042);frame(4);assert(!sc_rc_snapshot().valid);frame(8);assert(!sc_rc_snapshot().valid);
+    nmea("GNRMC,123519,A,4807.038,N,01131.000,E,1.0,84.4,230394,,,A");assert(sc_gps_snapshot().valid);assert(fabs(sc_gps_snapshot().lat-48.1173)<1e-5);
+    nmea("GPRMC,123519,V,,,,,,,230394,,,N");assert(!sc_gps_snapshot().valid);
+    puts("PASS: route edit/CRC, odometry, tracking, SBUS flags and NMEA checksum");return 0;
+}

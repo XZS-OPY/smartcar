@@ -1,0 +1,23 @@
+# ADS generated build output and local editor files
+Debug/
+Release/
+.metadata/
+*.o
+*.d
+*.src
+*.elf
+*.hex
+*.map
+*.siz
+*.mdf
+*.log
+*.bak
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+.vscode/
+
+# Original optional local maintenance batch scripts
+/*.bat
