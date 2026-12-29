@@ -4,7 +4,7 @@
 
 ## 工程结构
 
-保留逐飞 TC264 原开源库及 ADS 工程结构；新增功能代码均放在 `code/`。进入 ADS 后刷新工程并执行 Build Project（不是 Debug/烧录）。原作者署名及 GPL-3.0-or-later 许可见 libraries/doc/GPL3_permission_statement.txt；新增模块采用相同许可。第三方 SDK 和库保留原许可声明。
+保留逐飞 TC264 原开源库及 ADS 工程结构；新增功能代码均放在 `code/`。进入 ADS 后刷新工程并执行 Build Project。原作者署名及 GPL-3.0-or-later 许可见 libraries/doc/GPL3_permission_statement.txt；新增模块采用相同许可。第三方 SDK 和库保留原许可声明。
 
 | 文件 | 功能 |
 |---|---|
@@ -22,7 +22,7 @@
 | 设备 | 信号 |
 |---|---|
 | IMU660RA | SPI0: P20.11 SCK / P20.14 MOSI / P20.12 MISO / P20.13 CS |
-| GPS DX-GP21-A | UART3 P15.7 RX（接模块 TX）；P15.6 TX 可不接；波特率配置默认 9600，尚未核对实物 |
+| GPS DX-GP21-A | UART3 P15.7 RX（接模块 TX）；P15.6 TX 可不接；波特率配置默认 9600，|
 | 逐飞 2.4G 枪式遥控器 | 原库 uart_receiver 明确使用 SBUS 100000、8E2、25 字节帧；接收机 TX → UART2 P10.6 RX，电源、共地；P10.5 TX 不接，不占 6 个 GPIO |
 | 3003 前轮舵机 | P33.9 PWM 50 Hz，中值 1500 us、初始范围 ±250 us（需台架校准） |
 | 有刷电机 | 默认假设单电机，P5: P21.2 DIR / P21.4 PWM（ATOM0_CH2），实际线序及正方向待确认 |
@@ -50,20 +50,3 @@ Flash 设计将 DFlash 第10、11逻辑页作为双槽：写入新槽、读取�
 - Manual：K3 启动手动调试，遥控油门回中位后才接管，K4 停止。自动模式独立于遥控；只有 SC_RC_OVERRIDE_ENABLE=1 且确认 CH3 开关映射后才允许临时手动接管；失联清除旧油门并恢复已启动的有效自主路径。纯手动失联停车。SC_COMPETITION=1 时不开启接收机串口。
 
 GPS 修正为可选、低增益局部校正；普通 GNSS 有米级误差，航向/里程漂移不可避免。实际回放必须校准并留足安全距离。本版只做地面路径记录/回放基础，不含视觉锥桶检测、坡道/翼控制、自主跨越或绕行策略的完整赛场实现；无实物和完整赛题条件不得宣称参赛可用。
-
-## 规则和参考来源
-
-- 总则（仍修订）：https://blog.csdn.net/zhuoqingjoking97298/article/details/171017946
-- 凌空飞渡答疑：https://blog.csdn.net/zhuoqingjoking97298/article/details/171081620
-- 专项赛题：https://blog.csdn.net/zhuoqingjoking97298/article/details/171080086 （当前未能取得正文，应以官方最终发布为准）
-- 器件列表：https://blog.csdn.net/zhuoqingjoking97298/article/details/171411637
-- 逐飞 TC264 开源库及 V2.6 主板原理图：https://gitee.com/seekfree/TC264_Library
-- 逐飞遥控器资料：https://gitee.com/seekfree/Gun_Remote
-
-R 车模、常规 GNSS、IMU 使用须符合当年规则；RTK、比赛中无线控制不允许。现有 3003 舵机、普通电机和通用主板仅用于调试，正式比赛限定配件、自制主板、过程留痕及赛题最终要求必须由参赛队伍复核。本次采用 AI 辅助开发，需保留自主设计、验证、改进记录。
-
-## 验证
-
-使用 Windows MinGW GCC 运行 `powershell -ExecutionPolicy Bypass -File tests/run_core_tests.ps1`，测试纯算法、路线读写数据校验、点插删改、里程推算、路径跟踪、SBUS 标志与 NMEA 校验。ADS TASKING 目标编译、板上存储、屏幕、无线、导航与实车性能须另行验证。未烧录、未启动车辆。
-
-本次实际验证：MinGW GCC 两组测试通过（路线/CRC/里程/跟踪/SBUS/NMEA；模拟模式切换、无遥控自主运行、失联回归自主）。板级模块采用模拟逐飞 API 做默认与启用分支 C99 语法检查通过。真实 TASKING 编译器独立运行被非商业许可限制；ADS 无界面构建又遇到 Workbench 初始化错误，因此尚无本版 TC264 ELF，不能直接烧录旧 Debug 产物。请在原 ADS 图形界面刷新并 Build Project。
