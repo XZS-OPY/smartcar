@@ -201,7 +201,7 @@ IFX_INTERRUPT(uart1_rx_isr, 0, UART1_RX_INT_PRIO)
     camera_uart_handler();                          // 摄像头参数配置统一回调函数
 }
 
-// 串口2默认连接到无线转串口模块
+// 串口2连接到 SBUS 遥控接收机
 IFX_INTERRUPT(uart2_tx_isr, 0, UART2_TX_INT_PRIO)
 {
     interrupt_global_enable(0);                     // 开启中断嵌套
@@ -213,12 +213,12 @@ IFX_INTERRUPT(uart2_tx_isr, 0, UART2_TX_INT_PRIO)
 IFX_INTERRUPT(uart2_rx_isr, 0, UART2_RX_INT_PRIO)
 {
     interrupt_global_enable(0);                     // 开启中断嵌套
-    sc_rc_isr();                 // 无线模块统一回调函数
+    sc_rc_isr();                 // 遥控接收机回调
 
 
 
 }
-// 串口3默认连接到GPS定位模块
+// 串口3保留原库回调，本应用不初始化
 IFX_INTERRUPT(uart3_tx_isr, 0, UART3_TX_INT_PRIO)
 {
     interrupt_global_enable(0);                     // 开启中断嵌套
@@ -230,7 +230,7 @@ IFX_INTERRUPT(uart3_tx_isr, 0, UART3_TX_INT_PRIO)
 IFX_INTERRUPT(uart3_rx_isr, 0, UART3_RX_INT_PRIO)
 {
     interrupt_global_enable(0);                     // 开启中断嵌套
-    sc_gps_isr();                           // GNSS串口回调函数
+    gnss_uart_callback();                           // GNSS串口回调函数
 
 
 

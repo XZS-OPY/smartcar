@@ -1,34 +1,135 @@
-#include "sc_route.h"
 #include "sc_control.h"
-#include "sc_serial.h"
 #include <assert.h>
-#include <stdio.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
-static void frame(unsigned flags){
-    unsigned j,i; uint8_t b[25]={0}; b[0]=15;b[23]=flags;
-    for(i=0;i<6;i++)for(j=0;j<11;j++)if(((992+i*10)>>j)&1)b[1+(i*11+j)/8]|=1<<((i*11+j)%8);
-    static unsigned tick=10000;for(i=0;i<25;i++)sc_sbus_byte(b[i],tick+i*120,tick/1000);tick+=10000;
+
+static void frame(unsigned flags, unsigned gap, unsigned end)
+{
+    unsigned i, j;
+    static uint32_t tick;
+    uint8_t b[25] = {0};
+    tick += gap;
+    b[0] = 15;
+    b[23] = flags;
+    b[24] = end;
+    for (i = 0; i < 6; i++)
+        for (j = 0; j < 11; j++)
+            if (((992 + i * 10) >> j) & 1) b[1 + (i * 11 + j) / 8] |= 1 << ((i * 11 + j) % 8);
+    for (i = 0; i < 25; i++) sc_sbus_byte(b[i], tick * 1000 + i * 120, tick);
 }
-static void nmea(const char *body){
-    unsigned char x=0;char s[128];unsigned i;
-    for(i=0;body[i];i++)x^=body[i];
-    sprintf(s,"$%s*%02X\r\n",body,x);
-    for(i=0;s[i];i++)sc_gps_byte(s[i]);
-    sc_gps_process(100);
-}
-int main(void){
-    ScRoute r; ScFollower f; ScPose pose; float steer,throttle;
-    sc_route_reset(&r);assert(sc_route_point(&r,0,0,0)==1);assert(sc_route_point(&r,0.05,0,0.1)==0);
-    assert(sc_route_point(&r,1,0,0.1)==1);assert(sc_route_insert(&r,0));assert(r.count==3);assert(fabsf(r.p[1].x-.5f)<1e-6);
-    assert(sc_route_move(&r,1,0,.05));assert(sc_route_delete(&r,1));assert(r.count==2);
-    sc_route_seal(&r,3);assert(sc_route_valid(&r));r.p[1].x=1.5;assert(!sc_route_valid(&r));r.p[1].x=1;
-    sc_pose_reset(&pose);sc_pose_step(&pose,0,.02,.02);assert(fabsf(pose.x-.02f)<1e-5);
-    pose.speed=0;sc_follow_begin(&f);assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==1);assert(throttle>0&&fabsf(steer)<.01);
-    pose.x=1;assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==0);assert(throttle==0);
-    sc_follow_begin(&f);pose.x=0;pose.y=1;assert(sc_follow_step(&f,&r,&pose,.01,.3,1,&steer,&throttle)==-1);
-    frame(0);assert(sc_rc_snapshot().valid&&sc_rc_snapshot().ch[5]==1042);frame(4);assert(!sc_rc_snapshot().valid);frame(8);assert(!sc_rc_snapshot().valid);
-    nmea("GNRMC,123519,A,4807.038,N,01131.000,E,1.0,84.4,230394,,,A");assert(sc_gps_snapshot().valid);assert(fabs(sc_gps_snapshot().lat-48.1173)<1e-5);
-    nmea("GPRMC,123519,V,,,,,,,230394,,,N");assert(!sc_gps_snapshot().valid);
-    puts("PASS: route edit/CRC, odometry, tracking, SBUS flags and NMEA checksum");return 0;
+
+int main(void)
+{
+    ScRoute r;
+    ScFollower f;
+    ScOutput d = {0};
+    ScDrive in;
+    ScRc rc;
+    unsigned i;
+    assert(sizeof(ScRoute) <= 4096);
+    assert(sc_wrap_deg(181) == -179 && sc_wrap_deg(-181) == 179);
+    sc_route_reset(&r);
+    assert(sc_route_add(&r, 0, 0, 0, 0, 0));
+    assert(!sc_route_add(&r, 0, 1, 0, 0, 1));
+    assert(!sc_route_add(&r, 65536, 0, 0, 0, 1));
+    assert(sc_route_add(&r, 100, 10, 0.3f, 0.4f, 1));
+    assert(sc_route_add(&r, 200, 20, 0.5f, 0.6f, 1));
+    assert(sc_route_add(&r, 300, 25, 0, 0, 0));
+    assert(r.marks == 2 && sc_route_unmark(&r) && r.marks == 1);
+    assert(fabsf(sc_point_throttle(&r, &r.p[2]) - .6f) < .008f);
+    assert(!(r.p[2].power & SC_MARK_BIT));
+    assert(sc_route_usable(&r));
+    sc_route_seal(&r, 7);
+    assert(sc_route_valid(&r));
+    r.p[1].steer++;
+    assert(!sc_route_valid(&r));
+    r.p[1].steer--;
+    r.p[2].ms = 100;
+    sc_route_seal(&r, 8);
+    assert(!sc_route_valid(&r));
+    r.p[2].ms = 200;
+    r.p[3].power = 1;
+    assert(!sc_route_usable(&r));
+    r.p[3].power = 0;
+    sc_follow_begin(&f);
+    assert(sc_follow_step(&f, &r, 50, 5, &in) == 1 && in.throttle == 0);
+    assert(sc_follow_step(&f, &r, 150, 15, &in) == 1 && f.marks == 1);
+    assert(fabsf(in.steer - .4f) < .001f && fabsf(in.throttle - .5f) < .001f);
+    assert(sc_follow_step(&f, &r, 150, 10, &in) == 1 && in.steer > .4f);
+    assert(sc_follow_step(&f, &r, 150, 20, &in) == 1 && in.steer < .4f);
+    assert(sc_follow_step(&f, &r, 190, -50, &in) < 0 && in.throttle == 0);
+    assert(sc_follow_step(&f, &r, 300, 25, &in) == 0 && !in.throttle && !in.steer);
+    r.p[1].yaw_cd = 17900;
+    r.p[2].yaw_cd = -17900;
+    sc_follow_begin(&f);
+    assert(sc_follow_step(&f, &r, 150, -180, &in) == 1 && fabsf(f.error_deg) < .001f);
+    assert(sc_route_unmark(&r) && !sc_route_unmark(&r));
+    for (i = r.count; i < SC_ROUTE_MAX; i++) assert(sc_route_add(&r, i * 50 + 120, 0, 0, 0, 0));
+    assert(!sc_route_add(&r, 65000, 0, 0, 0, 1));
+
+    sc_route_reset(&r);
+    assert(sc_route_add(&r, 0, 0, 0, 0, 0));
+    assert(sc_route_add(&r, 100, 0, .2f, -.4f, 1));
+    assert(sc_route_add(&r, 200, 0, .2f, -.6f, 0));
+    assert(sc_route_add(&r, 300, 0, 0, 0, 0));
+    sc_route_seal(&r, 10);
+    assert(sc_route_valid(&r) && r.marks == 1);
+    sc_follow_begin(&f);
+    assert(sc_follow_step(&f, &r, 150, -10, &in) == 1);
+    assert(fabsf(in.throttle + .5f) < .001f && f.marks == 1);
+    assert(fabsf(in.steer - (.2f - 10 * SC_YAW_KP)) < .001f);
+    assert(sc_route_unmark(&r) && sc_point_throttle(&r, &r.p[1]) < 0);
+    r.p[2].power = 10;
+    assert(!sc_route_usable(&r)); /* sign change without a zero sample */
+    r.p[2].power = SC_REVERSE_BIT;
+    assert(!sc_route_usable(&r)); /* invalid negative zero */
+    r.version = 2;
+    r.p[1].power = 90 | SC_MARK_BIT;
+    r.marks = 1;
+    r.p[2].power = 100;
+    sc_route_seal(&r, 11);
+    assert(sc_route_valid(&r));
+    sc_follow_begin(&f);
+    assert(sc_follow_step(&f, &r, 150, 0, &in) == 1);
+    assert(fabsf(in.throttle - .95f) < .001f && f.marks == 1);
+    r.p[2].power = 101;
+    assert(!sc_route_usable(&r));
+
+    frame(0, 10, 0);
+    rc = sc_rc_snapshot();
+    assert(rc.valid && rc.ch[5] == 1042 && !rc.faults);
+    in = sc_rc_input(&rc);
+    assert(!in.steer && !in.throttle);
+    rc.ch[0] = 1812;
+    rc.ch[1] = 1812;
+    sc_drive_step(&d, sc_rc_input(&rc), 0xfffffff0u, 10);
+    assert(d.throttle > 0 && d.throttle <= .031f && d.steer > 0 && d.steer <= .121f);
+    rc.ch[1] = 172;
+    sc_drive_step(&d, sc_rc_input(&rc), 0xfffffffau, 10);
+    assert(!d.throttle);
+    sc_drive_step(&d, sc_rc_input(&rc), 0xfffffffau + SC_DIRECTION_PAUSE_MS - 1, 10);
+    assert(!d.throttle);
+    sc_drive_step(&d, sc_rc_input(&rc), 0xfffffffau + SC_DIRECTION_PAUSE_MS, 10);
+    assert(d.throttle < 0 && d.throttle >= -.031f);
+    for (i = 1; i <= 40; i++) sc_drive_step(&d, sc_rc_input(&rc), 300 + i * 10, 10);
+    assert(d.throttle == -1);
+    sc_drive_stop(&d, 710);
+    rc.ch[1] = 1812;
+    sc_drive_step(&d, sc_rc_input(&rc), 720, 10);
+    assert(!d.throttle);
+    rc.ch[1] = 992;
+    sc_drive_step(&d, sc_rc_input(&rc), 710 + SC_DIRECTION_PAUSE_MS, 10);
+    assert(!d.throttle);
+    frame(0, 10, 77);
+    assert(sc_rc_snapshot().tick == 10);
+    frame(4, 10, 0);
+    assert(!sc_rc_snapshot().valid);
+    frame(8, 10, 0);
+    assert(!sc_rc_snapshot().valid);
+    frame(0, 10, 0);
+    frame(0, SC_RC_TIMEOUT_MS, 0);
+    assert(sc_rc_snapshot().valid && sc_rc_snapshot().faults == 3);
+    puts("PASS: SBUS, direction dwell/wrap, v2 forward compatibility, v3 reverse yaw/markers, CRC and stop");
+    return 0;
 }

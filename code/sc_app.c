@@ -1,239 +1,315 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* 主状态机：独立自主运行与遥控调车；不允许陈旧遥控油门继续驱动。
- * 所有UI编辑、Flash操作都只能在停机状态执行。 */
 #include "sc_app.h"
 #include "sc_board.h"
 #include "sc_control.h"
-#include <stdio.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
-typedef enum { MENU,MONITOR,RECORD,EDIT,REPLAY,SETTINGS,MANUAL } Page;
-static Page page=MENU,shown=(Page)-1;
-static ScRoute route,backup;
-static ScPose pose;
-static ScFollower follower;
-static uint32_t last_step,last_ui,last_gps,last_advance;
-static unsigned target_previous;
-static int recording,auto_run,manual_run,override,edit_mode,selection,menu,setting,gps_enabled;
-static float maxspeed=SC_MAX_SPEED,spacing=SC_RECORD_SPACING,steer_kp=1.1f;
-static int center=SC_SERVO_CENTER_US;
-static int dirty;
-static const char *status="READY";
-static int gps_anchor;
-static double gps_lat,gps_lon;
-static float gps_yaw,gps_x,gps_y;
-static float command_steer,command_throttle;
-static int rc_armed;
-static unsigned last_buttons,stable_buttons;static uint32_t button_since;
-static const char *names[]={"Monitor","Record","Edit","Replay","Settings","Manual"};
-static const char *params[]={"Speed m/s","Spacing m","Steer Kp","Center us","GPS correct","Speed Kp","Speed Ki"};
-static float speed_kp=1.2f,speed_ki=0.3f;
-static void stop(const char *why){
-    recording=auto_run=manual_run=override=rc_armed=0;
-    command_throttle=command_steer=0; sc_board_drive(0,0,0,center);status=why;
+
+typedef enum { LOCKED, MANUAL, RECORD, REPLAY } Mode;
+enum { K1 = 1, K2 = 2, K3 = 4, K4 = 8 };
+enum { RC_RECORD = 1, RC_MARK = 2, RC_UNDO = 4, RC_SAVE = 8 };
+
+static struct {
+    Mode mode;
+    const char *status;
+    ScRoute route, draft;
+    ScFollower follow;
+    ScOutput drive;
+    ScRc rc;
+    float yaw;
+    int imu, fresh, neutral, holding, wait_center;
+    uint32_t step, start, since_input, hold_start, button_since, ui;
+    unsigned raw_keys, keys, aux_ready, aux_high, row;
+} app;
+
+static void zero_output(void)
+{
+    sc_drive_stop(&app.drive, app.step);
+    sc_board_drive(0, 0, 0);
 }
-static int moving(void){return recording||auto_run||manual_run;}
-static void to_page(Page p){page=p;dirty=1;}
-static void reset_pose(void){sc_pose_reset(&pose); gps_anchor=0;last_gps=0;}
-static float norm_rc(uint16_t v){float x=((float)v-SC_RC_CENTER)/SC_RC_SPAN;return fabsf(x)<0.06f?0:sc_clamp(x,-1,1);}
-static void gps_correct(ScGps gps,uint32_t now){
-    float east,north,dx,dy,err;
-    if(!gps_enabled||!gps.valid||now-gps.tick>2500u||gps.tick==last_gps)return;
-    last_gps=gps.tick;
-    /* 没有磁罗盘时，GPS航迹角需要移动才可信。起点仍由用户对准。
-     * 第一条可靠移动航迹只建立局部坐标锚点，不突变位置。 */
-    if(!gps_anchor){
-        if(gps.speed<0.25f||pose.speed<0.18f)return;
-        gps_anchor=1;gps_lat=gps.lat;gps_lon=gps.lon;gps_x=pose.x;gps_y=pose.y;
-        gps_yaw=SC_PI/2-gps.course*SC_PI/180.0f-pose.yaw;return;
+
+static void lock(const char *why, uint32_t now)
+{
+    app.mode = LOCKED;
+    app.status = why;
+    app.holding = app.neutral = app.wait_center = 0;
+    app.since_input = now;
+    app.aux_ready = app.aux_high = 0;
+    zero_output();
+}
+
+/* 每次按下只产生一个事件。K4 在控制周期直接按电平检查，优先于其他操作。 */
+static unsigned buttons(unsigned raw, uint32_t now)
+{
+    unsigned event = 0;
+    if (raw != app.raw_keys) {
+        app.raw_keys = raw;
+        app.button_since = now;
     }
-    north=(float)((gps.lat-gps_lat)*111319.49);
-    east=(float)((gps.lon-gps_lon)*111319.49*cos(gps_lat*SC_PI/180.0));
-    dx=gps_x+east*cosf(gps_yaw)+north*sinf(gps_yaw)-pose.x;
-    dy=gps_y-east*sinf(gps_yaw)+north*cosf(gps_yaw)-pose.y;
-    err=sqrtf(dx*dx+dy*dy);
-    if(err<4.0f){pose.x+=sc_clamp(dx*0.10f,-0.12f,0.12f);pose.y+=sc_clamp(dy*0.10f,-0.12f,0.12f);}
-}
-static unsigned buttons(uint32_t now){
-    unsigned raw=sc_board_buttons(),event=0;
-    if(raw!=last_buttons){last_buttons=raw;button_since=now;}
-    if(now-button_since>=25&&raw!=stable_buttons){event=raw&~stable_buttons;stable_buttons=raw;}
+    if (now - app.button_since >= 25u) {
+        event = raw & ~app.keys;
+        app.keys = raw;
+    }
     return event;
 }
-static void go_record(void){
-    if(!sc_board_ready()){status="NEED ENCODER/IMU";return;}
-    backup=route; sc_route_reset(&route);reset_pose();
-    sc_route_point(&route,0,0,0);recording=1;rc_armed=0;status="RECORDING";dirty=1;
-}
-static void begin_replay(uint32_t now){
-    if(!sc_board_ready()||!SC_MOTOR_ENABLE||!sc_route_usable(&route)){status="CHECK ROUTE/DRIVE";return;}
-    if(sqrtf(route.p[0].x*route.p[0].x+route.p[0].y*route.p[0].y)>0.15f){status="ORIGIN NOT ZERO";return;}
-    reset_pose();sc_follow_begin(&follower);follower.speed.kp=speed_kp;follower.speed.ki=speed_ki;
-    auto_run=1;last_advance=now;target_previous=1;rc_armed=0;status="AUTO RUN";dirty=1;
-}
-static void adjust(int direction){
-    switch(setting){
-    case 0:maxspeed=sc_clamp(maxspeed+direction*0.05f,0.10f,SC_MAX_SPEED);break;
-    case 1:spacing=sc_clamp(spacing+direction*0.05f,0.05f,1);break;
-    case 2:steer_kp=sc_clamp(steer_kp+direction*0.1f,0.1f,3);break;
-    case 3:center=(int)sc_clamp((float)(center+direction*10),1400,1600);break;
-    case 4:gps_enabled=!gps_enabled;break;
-    case 5:speed_kp=sc_clamp(speed_kp+direction*0.1f,0,3);break;
-    case 6:speed_ki=sc_clamp(speed_ki+direction*0.05f,0,1);break;
+
+/* 必须在解锁后先见低位，再连续两帧高位才触发。长按、上电高位、断线重连不触发。 */
+static unsigned aux_events(void)
+{
+    static const unsigned channels[] = {
+        SC_RC_RECORD_CH, SC_RC_MARK_CH, SC_RC_UNDO_CH, SC_RC_SAVE_CH
+    };
+    unsigned i, event = 0;
+    for (i = 0; i < 4; i++) {
+        unsigned mask = 1u << i, ch = channels[i];
+        uint16_t v;
+        if (ch < 3 || ch > 6) continue;
+        v = app.rc.ch[ch - 1];
+        if (v <= SC_RC_SWITCH_LOW) app.aux_ready |= mask;
+        if (v < SC_RC_SWITCH_HIGH) app.aux_high &= ~mask;
+        else if (app.aux_ready & mask) {
+            if (app.aux_high & mask) {
+                event |= mask;
+                app.aux_ready &= ~mask;
+            }
+            app.aux_high |= mask;
+        }
     }
+    return event;
 }
-/* K1上/减，K2下/加，K3确认/下一项，K4返回/急停。
- * 编辑模式使用K3依次切换选点、X、Y、插入、删除、保存。K4取消编辑。 */
-static void key(unsigned k,uint32_t now){
-    if(!k)return;
-    dirty=1;
-    if(moving()){
-        if(k&8){ if(recording){sc_route_point(&route,pose.x,pose.y,0.03f);stop("REC STOP");}else stop("STOP"); }
-        else if(recording&&(k&4)){sc_route_point(&route,pose.x,pose.y,0.03f);stop("REC STOP");}
+
+static void begin_record(uint32_t now)
+{
+    if (!app.imu) { app.status = "NO IMU"; return; }
+    if (!app.neutral) { app.status = "CENTER RC"; return; }
+    sc_route_reset(&app.draft);
+    sc_route_add(&app.draft, 0, 0, 0, 0, 0);
+    app.start = now;
+    app.yaw = 0;
+    app.mode = RECORD;
+    app.status = "RECORDING";
+}
+
+static void end_record(uint32_t now, const char *why)
+{
+    /* 最后一个点始终是零油门。无效或取消的录制不覆盖上一次完整路线。 */
+    ScRoute *r = &app.draft;
+    zero_output();
+    if (sc_route_add(r, now - app.start, app.yaw, 0, 0, 0) && sc_route_usable(r)) {
+        app.route = *r;
+        app.status = why;
+    } else app.status = "EMPTY / OLD KEPT";
+    app.mode = MANUAL;
+    app.wait_center = 1;
+}
+
+static void record_step(uint32_t now, unsigned key, unsigned aux)
+{
+    ScRoute *r = &app.draft;
+    const ScPoint *last = &r->p[r->count - 1];
+    uint32_t ms = now - app.start;
+    int mark = (key & K2) || (aux & RC_MARK);
+    /* 正反转之间的零油门也要立即采样，保留实际停顿。 */
+    int changed = (sc_point_throttle(r, last) == 0) != (app.drive.throttle == 0);
+    if ((key & K1) || (aux & RC_RECORD)) {
+        end_record(now, "REC OK IN RAM");
         return;
     }
-    if(page==MENU){
-        if(k&1)menu=(menu+5)%6;
-        if(k&2)menu=(menu+1)%6;
-        if(k&4){to_page((Page)(menu+1));status="READY"; if(page==EDIT){backup=route;selection=0;edit_mode=0;}}
+    if (r->count >= SC_ROUTE_MAX - 1 || ms >= 65535u - SC_CONTROL_TIMEOUT_MS) {
+        end_record(now, "FULL / IN RAM");
         return;
     }
-    if(k&8){
-        if(page==EDIT){route=backup;status="EDIT CANCEL";} to_page(MENU);return;
+    if (aux & RC_UNDO) {
+        app.status = sc_route_unmark(r) ? "MARK UNDONE" : "NO MARK";
+        mark = 0;
     }
-    switch(page){
-    case RECORD:
-        if(k&4)go_record();
-        if(k&1)status=sc_store_save(&route)?"SAVED":"SAVE LOCKED/FAIL";
-        if(k&2){route=backup;status="UNDO RECORD";}
+    if (mark || changed || ms - last->ms >= SC_SAMPLE_MS) {
+        sc_route_add(r, ms, app.yaw, app.drive.steer, app.drive.throttle, mark);
+        if (mark) app.status = "MARK ADDED";
+    }
+}
+
+static void begin_replay(uint32_t now)
+{
+    if (!app.imu) { app.status = "NO IMU"; return; }
+    if (!sc_route_usable(&app.route)) { app.status = "NO ROUTE"; return; }
+    app.mode = REPLAY;
+    app.status = "REPLAY";
+    app.yaw = 0;
+    app.start = now;
+    sc_follow_begin(&app.follow);
+    zero_output();
+}
+
+static void manual_keys(uint32_t now, unsigned key, unsigned aux)
+{
+    if ((key & K1) || (aux & RC_RECORD)) {
+        app.holding = 0;
+        begin_record(now);
+    } else if ((key & K2) || (aux & RC_SAVE)) {
+        app.holding = 0;
+        if (!app.neutral) { app.status = "CENTER RC"; return; }
+        if (!sc_route_usable(&app.route)) { app.status = "NO ROUTE"; return; }
+        zero_output();
+        app.status = sc_store_save(&app.route) ? "SAVED" : "RAM / SAVE FAIL";
+        /* 写 Flash 期间禁止驱动。只接受写完后新收到的中位信号。 */
+        app.step = app.since_input = sc_ms();
+        app.neutral = 0;
+        app.wait_center = 1;
+        app.aux_ready = app.aux_high = 0;
+    } else if (key & K3) {
+        app.holding = app.neutral;
+        app.hold_start = now;
+        app.status = app.holding ? "HOLD K3 TO RUN" : "CENTER RC";
+    } else if (app.holding) {
+        if (!(app.raw_keys & K3) || !app.neutral) {
+            app.holding = 0;
+            app.status = "RC READY";
+        } else if (now - app.hold_start >= SC_REPLAY_HOLD_MS) {
+            app.holding = 0;
+            begin_replay(now);
+        }
+    }
+}
+
+static void control(uint32_t now, uint32_t dt, unsigned raw)
+{
+    unsigned key = buttons(raw, now), aux = 0;
+    ScDrive input, demand;
+    uint32_t previous_tick = app.rc.tick, previous_faults = app.rc.faults;
+    int was_fresh = app.fresh;
+    float gyro;
+    int centered;
+
+    app.rc = sc_board_rc();
+    /* 快照可能恰好跨越一次 1 ms 中断，须用取完快照后的时钟判断帧龄。 */
+    app.fresh = app.rc.valid && app.rc.faults == previous_faults &&
+                sc_ms() - app.rc.tick < SC_RC_TIMEOUT_MS;
+    if ((raw & K4) || (app.keys & K4)) { lock("STOP / K3 ARM", now); return; }
+    if (dt >= SC_CONTROL_TIMEOUT_MS) { lock("TIME FAULT", now); return; }
+    if (!app.fresh) { lock("RC LOST", now); return; }
+    if (!was_fresh) app.status = app.route.count ? "ROUTE READY" : "K3 ARM";
+
+    input = sc_rc_input(&app.rc);
+    centered = input.steer == 0 && input.throttle == 0;
+    if (!centered) app.since_input = now;
+    app.neutral = centered && now - app.since_input >= SC_NEUTRAL_MS;
+    app.imu = sc_board_gyro(&gyro) && fabsf(gyro) <= 2000.0f;
+    if (app.imu) app.yaw = sc_wrap_deg(app.yaw + gyro * (dt * 0.001f));
+
+    if (app.mode == LOCKED) {
+        if (!SC_MOTOR_ENABLE) app.status = "DRIVE DISABLED";
+        else if (key & K3) {
+            if (!app.neutral) app.status = "CENTER RC";
+            else {
+                app.mode = MANUAL;
+                app.wait_center = 0;
+                app.status = "RC READY";
+            }
+        }
+        return; /* 解锁这一次 K3 不用于回放 */
+    }
+
+    if (app.rc.tick != previous_tick) aux = aux_events();
+    if (app.wait_center) {
+        if (!app.neutral) return;
+        app.wait_center = 0;
+    }
+
+    demand = input;
+    if (app.mode == REPLAY) {
+        /* 遥控优先，切回后不会因为松开摇杆而恢复自动。 */
+        if (!centered || (aux & RC_RECORD) || (key & K1)) {
+            app.mode = MANUAL;
+            app.status = "RC TAKEOVER";
+            zero_output();
+        } else {
+            int result;
+            if (!app.imu) { lock("IMU FAULT", now); return; }
+            result = sc_follow_step(&app.follow, &app.route, now - app.start, app.yaw, &demand);
+            if (result < 0) { lock("YAW FAULT", now); return; }
+            if (!result) {
+                app.mode = MANUAL;
+                app.status = "FINISH";
+                zero_output();
+                return;
+            }
+        }
+    } else if (app.mode == RECORD) {
+        if (!app.imu) {
+            app.mode = MANUAL;
+            app.status = "IMU / OLD KEPT";
+        }
+    } else {
+        manual_keys(now, key, aux);
+        if (app.wait_center || app.mode == REPLAY) return;
+    }
+
+    sc_drive_step(&app.drive, demand, now, dt);
+    if (app.mode == RECORD && now != app.start) {
+        record_step(now, key, aux);
+        if (app.mode != RECORD) return;
+    }
+    if (sc_ms() - now >= SC_CONTROL_TIMEOUT_MS) { lock("TIME FAULT", now); return; }
+    sc_board_drive(app.drive.steer, app.drive.throttle, 1);
+}
+
+/* 每次只刷新一行，避免整屏传输阻塞遥控和陀螺仪采样。 */
+static void display(uint32_t now)
+{
+    static const char *names[] = {"LOCKED", "MANUAL", "RECORD", "REPLAY"};
+    const ScRoute *r = app.mode == RECORD ? &app.draft : &app.route;
+    unsigned ms = app.mode == RECORD || app.mode == REPLAY ? now - app.start :
+                  (r->count ? r->p[r->count - 1].ms : 0);
+    char s[48];
+    unsigned row = app.row;
+    switch (row) {
+    case 0:
+        sprintf(s, "%s RC:%s %s", names[app.mode], app.fresh ? "OK" : "--",
+                app.drive.throttle > 0 ? "FWD" : (app.drive.throttle < 0 ? "REV" : "---"));
         break;
-    case EDIT:
-        if(k&4)edit_mode=(edit_mode+1)%7;
-        if(k&3){
-            int d=(k&1)?-1:1;
-            switch(edit_mode){
-            case 0:if(route.count)selection=(selection+d+(int)route.count)%(int)route.count;break;
-            case 1:if(selection)sc_route_move(&route,selection,d*0.05f,0);break;
-            case 2:if(selection)sc_route_move(&route,selection,0,d*0.05f);break;
-            case 3:if(d>0&&sc_route_insert(&route,selection))selection++;break;
-            case 4:if(route.count&&d>0&&selection>0&&sc_route_delete(&route,selection)&&selection>=(int)route.count)selection--;break;
-            case 5:if(d>0){if(sc_store_save(&route)){backup=route;status="SAVED";}else{backup=route;status="RAM ONLY";}}break;
-            case 6:if(d>0){sc_route_reset(&route);selection=0;status="CLEARED IN RAM";}break;
-            }
-        }break;
-    case REPLAY: if(k&4)begin_replay(now);break;
-    case SETTINGS: if(k&4)setting=(setting+1)%7;if(k&1)adjust(-1);if(k&2)adjust(1);break;
-    case MANUAL: if((k&4)&&SC_MOTOR_ENABLE&&!SC_COMPETITION){manual_run=1;rc_armed=0;status="RC NEUTRAL";}break;
-    case MONITOR:if(k&4)reset_pose();break;
-    default:break;
+    case 1: sprintf(s, "%s", app.status); break;
+    case 2: sprintf(s, "IMU:%s Yaw%+d", app.imu ? "OK" : "--", (int)app.yaw); break;
+    case 3: sprintf(s, "1:%u 2:%u", (unsigned)app.rc.ch[0], (unsigned)app.rc.ch[1]); break;
+    case 4: sprintf(s, "3:%u 4:%u", (unsigned)app.rc.ch[2], (unsigned)app.rc.ch[3]); break;
+    case 5: sprintf(s, "5:%u 6:%u", (unsigned)app.rc.ch[4], (unsigned)app.rc.ch[5]); break;
+    case 6: sprintf(s, "P%u M%u %u.%02us", app.mode == REPLAY ? app.follow.index + 1 : (unsigned)r->count,
+                    app.mode == REPLAY ? app.follow.marks : (unsigned)r->marks, ms / 1000, ms / 10 % 100); break;
+    case 7:
+        if (app.mode == LOCKED) sprintf(s, "%s", app.neutral ? "K3 ARM" : "CENTER RC");
+        else if (app.mode == RECORD) sprintf(s, "K1 END  K2 MARK");
+        else if (app.mode == REPLAY) sprintf(s, "Yaw err %+d", (int)app.follow.error_deg);
+        else sprintf(s, "%s", app.wait_center ? "CENTER RC" : "K1 REC K2 SAVE");
+        break;
+    default: sprintf(s, "%s", app.mode == MANUAL ? "Hold K3 RUN K4 STOP" : "K4 STOP"); break;
     }
+    sc_display_line(row, s);
+    app.row = (row + 1) % 9;
 }
-static void line(unsigned row,const char *s){ char buf[41]; unsigned w=sc_display_width()/8u,i;
-    unsigned length=(unsigned)strlen(s);
-    if(w>40)w=40;
-    for(i=0;i<w;i++)buf[i]=i<length?s[i]:' ';
-    buf[w]=0;
-    sc_display_text(0,row*16,buf);
+
+void sc_app_init(void)
+{
+    float gyro;
+    memset(&app, 0, sizeof(app));
+    sc_board_init();
+    app.imu = sc_board_gyro(&gyro);
+    sc_route_reset(&app.route);
+    app.status = sc_store_load(&app.route) ? "ROUTE LOADED" : "K3 ARM";
+    app.raw_keys = app.keys = sc_board_buttons();
+    app.step = app.ui = app.since_input = sc_ms();
+    zero_output();
 }
-static void plot(void){
-    unsigned i,width=sc_display_width(),height=sc_display_height(),x,y;float minx=0,maxx=0,miny=0,maxy=0,scale;
-    if(height<=112||width<20)return;
-    for(i=0;i<route.count;i++){ if(route.p[i].x<minx)minx=route.p[i].x;if(route.p[i].x>maxx)maxx=route.p[i].x;if(route.p[i].y<miny)miny=route.p[i].y;if(route.p[i].y>maxy)maxy=route.p[i].y;}
-    scale=sc_clamp((width-8)/(sc_clamp(maxx-minx,0.1f,4000)),0,(height-104)/(sc_clamp(maxy-miny,0.1f,4000)));
-    if(recording){
-        /* 录制时固定尺度，避免轨迹不断缩放造成旧像素残留。超出视野的点仍记录。 */
-        for(i=0;i<route.count;i++){
-            int px=(int)(width/2)+ (int)(route.p[i].x*15.0f);
-            int py=(int)((height+96)/2)- (int)(route.p[i].y*15.0f);
-            if(px>1&&px<(int)width-1&&py>96&&py<(int)height-1)sc_display_point(px,py,0);
-        }
-        return;
+
+void sc_app_task(void)
+{
+    uint32_t now = sc_ms(), dt = now - app.step;
+    if (dt >= SC_CONTROL_MS) {
+        app.step = now;
+        control(now, dt, sc_board_buttons());
     }
-    for(i=0;i<route.count;i++){
-        x=4+(unsigned)((route.p[i].x-minx)*scale);
-        y=height-4-(unsigned)((route.p[i].y-miny)*scale);
-        sc_display_point(x,y,(int)i==selection);
+    if (now - app.ui >= 20u) {
+        app.ui = now;
+        display(now);
     }
-}
-static void display(ScRc rc,ScGps gps,uint32_t now){
-    char s[64];unsigned i;
-    /* 运动中只刷新文本，不整屏清除，减少阻塞；静止编辑时重画轨迹。 */
-    if(shown!=page||(!moving()&&dirty)){sc_display_clear();shown=page;}
-    if(page==MENU){
-        line(0,"Smartcar TC264");for(i=0;i<6;i++){sprintf(s,"%c %s",i==(unsigned)menu?'>':' ',names[i]);line(i+1,s);}
-    }else{
-        line(0,names[page-1]);line(1,status);
-        switch(page){
-        case MONITOR:
-            sprintf(s,"Yaw %+.1f deg",pose.yaw*180/SC_PI);line(2,s);sprintf(s,"Speed %.2f m/s",pose.speed);line(3,s);
-            sprintf(s,"GPS:%s RC:%s",gps.valid&&now-gps.tick<2500?"OK":"--",rc.valid&&now-rc.tick<SC_RC_TIMEOUT_MS?"OK":"--");line(4,s);
-            sprintf(s,"CH1:%u CH2:%u",rc.ch[0],rc.ch[1]);line(5,s);break;
-        case RECORD:
-            sprintf(s,"Points %u/%u",(unsigned)route.count,SC_ROUTE_MAX);line(2,s);
-            sprintf(s,"Length %.2f m",sc_route_length(&route));line(3,s);line(4,recording?"K3/K4 stop":"K1 save K3 start");line(5,"K2 undo");
-            plot();break;
-        case EDIT:{const char *m[]={"Select","X +/-5cm","Y +/-5cm","K2 insert","K2 delete","K2 confirm/save","K2 clear route"};
-            line(2,m[edit_mode]);sprintf(s,"Point %d/%u",selection+1,(unsigned)route.count);line(3,s);
-            if(route.count){sprintf(s,"X %.2f Y %.2f",route.p[selection].x,route.p[selection].y);line(4,s);}line(5,"K3 mode K4 cancel");plot();break;}
-        case REPLAY:
-            sprintf(s,"Target %u/%u",follower.target,(unsigned)route.count);line(2,s);sprintf(s,"Error %.2f m",follower.error);line(3,s);sprintf(s,"Speed %.2f m/s",pose.speed);line(4,s);line(5,"K3 start K4 stop");break;
-        case SETTINGS:
-            line(2,params[setting]);switch(setting){
-                case 0:sprintf(s,"%.2f",maxspeed);break;case 1:sprintf(s,"%.2f",spacing);break;case 2:sprintf(s,"%.2f",steer_kp);break;
-                case 3:sprintf(s,"%d",center);break;case 4:sprintf(s,"%s",gps_enabled?"ON":"OFF");break;case 5:sprintf(s,"%.2f",speed_kp);break;default:sprintf(s,"%.2f",speed_ki);break;}
-            line(3,s);line(4,"K1 - K2 +");line(5,"K3 next K4 back");break;
-        case MANUAL:
-            sprintf(s,"Steer %u",rc.ch[0]);line(2,s);sprintf(s,"Throttle %u",rc.ch[1]);line(3,s);line(4,"K3 arm K4 stop");line(5,SC_MOTOR_ENABLE?"DRIVE ENABLED":"DRIVE LOCKED");break;
-        default:break;
-        }
-    }
-    dirty=0;
-}
-void sc_app_init(void){
-    sc_route_reset(&route);sc_store_load(&route);backup=route;
-    sc_board_init();reset_pose();last_step=sc_ms();last_ui=last_step;dirty=1;
-}
-void sc_app_task(void){
-    uint32_t now=sc_ms(),elapsed=now-last_step; ScRc rc;ScGps gps;float gyro,ds,dt,steer=0,throttle=0;
-    int fresh,drive=0,result;
-    sc_gps_process(now);gps=sc_gps_snapshot();rc=sc_board_rc();
-    key(buttons(now),now);
-    if(elapsed>=10){
-        last_step=now;dt=elapsed*0.001f;
-        if(!sc_board_sensor(&gyro,&ds)||elapsed>100){ if(moving())stop("SENSOR/TIME FAULT"); }
-        else{
-            sc_pose_step(&pose,gyro,ds,dt);if(moving())gps_correct(gps,now);
-            if(recording&&sc_route_point(&route,pose.x,pose.y,spacing)<0)stop("ROUTE FULL");
-            fresh=!SC_COMPETITION&&rc.valid&&now-rc.tick<SC_RC_TIMEOUT_MS;
-            /* 自动回放启动必须由本机按键确认；CH3高电平才允许临时接管，掉线恢复自动。
-             * 未启动自动时，遥控等待中位后才允许驱动；失联立即清除遥控命令。 */
-            if(auto_run){
-                result=sc_follow_step(&follower,&route,&pose,dt,maxspeed,steer_kp,&steer,&throttle);
-                if(result<=0)stop(result==0?"FINISH":"PATH FAULT");
-                else{
-                    if(follower.target!=target_previous){target_previous=follower.target;last_advance=now;}
-                    if(now-last_advance>20000)stop("POINT TIMEOUT");
-                    else{
-                        drive=1;
-                        if(SC_RC_OVERRIDE_ENABLE&&fresh&&rc.ch[2]>1500){
-                            override=1;steer=SC_RC_STEER_SIGN*norm_rc(rc.ch[0]);throttle=SC_RC_THROTTLE_SIGN*norm_rc(rc.ch[1]);status="RC OVERRIDE";
-                            sc_pid_reset(&follower.speed);
-                        }else if(override){override=0;status="AUTO RESUME";}
-                    }
-                }
-            }else if((manual_run||recording)&&SC_MOTOR_ENABLE){
-                if(!fresh){rc_armed=0;if(manual_run)stop("RC LOST");}
-                else{
-                    if(!rc_armed&&fabsf(norm_rc(rc.ch[1]))<0.08f)rc_armed=1;
-                    if(rc_armed){drive=1;steer=SC_RC_STEER_SIGN*norm_rc(rc.ch[0]);throttle=SC_RC_THROTTLE_SIGN*norm_rc(rc.ch[1]);}
-                }
-            }
-            if(drive){
-                command_throttle+=sc_clamp(sc_clamp(throttle,0,1)-command_throttle,-0.15f,0.03f);
-                command_steer+=sc_clamp(steer-command_steer,-0.12f,0.12f);
-            }else{command_throttle=command_steer=0;}
-            sc_board_drive(command_steer,command_throttle,drive,center);
-        }
-    }
-    if(now-last_ui>=250u||dirty){last_ui=now;display(rc,gps,now);}
 }

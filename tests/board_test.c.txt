@@ -1,0 +1,150 @@
+/* Exercise the real board adapter using in-memory peripherals. */
+#include "sc_board.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t uint32;
+typedef uint16_t uint16;
+typedef uint8_t uint8;
+typedef int boolean;
+typedef int IfxStm_Index;
+enum { ATOM0_CH2_P21_4, ATOM1_CH1_P33_9, P21_2, UART_2, UART2_TX_P10_5, UART2_RX_P10_6,
+       CCU60_CH0, IPS200_TYPE_SPI, IMU660RA_SPI, IMU660RA_CHIP_ID, IMU660RA_SPI_R };
+#define gpio_init(...) ((void)0)
+#define gpio_get_level(pin) 1
+#define IfxStm_getAddress(i) (i)
+#define IfxStm_getFrequency(i) 100000000u
+#define IfxStm_getLower(i) stm
+#define uart_sbus_init(n,b,t,r) assert((n)==UART_2 && (b)==100000 && (r)==UART2_RX_P10_6)
+#define pit_ms_init(p,n) assert((p)==CCU60_CH0 && (n)==1)
+#define disableInterrupts() 1
+#define restoreInterrupts(x) ((void)(x))
+#define imu660ra_init() 0
+#define imu660ra_get_gyro() ((void)0)
+#define imu660ra_gyro_transition(z) (z)
+#define IMU660RA_USE_SOFT_IIC 0
+#define IMU660RA_CS(x) ((void)0)
+#define spi_read_8bit_registers(n,r,b,len) ((b)[1] = chip)
+#define system_delay_ms(ms) ((void)0)
+#define ips200_init(t) ((void)0)
+#define ips200_width_max 240u
+#define ips200_height_max 320u
+#define ips200_show_string(x,y,s) assert(strlen(s) == 30)
+#define EEPROM_PAGE_LENGTH 1024u
+#define EEPROM_PAGE_SIZE 8192u
+static uint32 stm, pwm[2], memory[12][2048];
+static struct { uint32 *start; } IfxFlash_dFlashTableEepLog[12];
+static uint8 chip = 0x24, rx;
+static float imu660ra_gyro_z = 2;
+static int corrupt, writes;
+static int dir = SC_MOTOR_DIR, flips;
+
+static void gpio_set_level(int pin, int high)
+{
+    assert(pin == P21_2 && !pwm[0] && high != dir);
+    dir = high;
+    flips++;
+}
+
+static int uart_query_byte(int uart, uint8 *b)
+{
+    assert(uart == UART_2);
+    *b = rx;
+    return 1;
+}
+static void pwm_set_duty(int channel, uint32 duty) { pwm[channel] = duty; }
+static void pwm_init(int channel, int hz, uint32 duty)
+{
+    assert(hz == (channel == ATOM0_CH2_P21_4 ? 20000 : 50));
+    pwm_set_duty(channel, duty);
+}
+static void flash_read_page(unsigned bank, unsigned page, uint32 *buf, unsigned n)
+{
+    unsigned i;
+    assert(!bank && page < 12 && n <= EEPROM_PAGE_LENGTH);
+    for (i = 0; i < n; i++) buf[i] = memory[page][i * 2];
+}
+static void flash_write_page(unsigned bank, unsigned page, const uint32 *buf, unsigned n)
+{
+    unsigned i;
+    assert(!bank && page < 12 && n <= EEPROM_PAGE_LENGTH && !pwm[0]);
+    memset(memory[page], 0, sizeof(memory[page]));
+    for (i = 0; i < n; i++) memory[page][i * 2] = buf[i];
+    if (corrupt) memory[page][20] ^= 1;
+    writes++;
+}
+
+#include "sc_board.c"
+
+int main(void)
+{
+    ScRoute r, restored;
+    float gyro;
+    unsigned i;
+    for (i = 0; i < 12; i++) IfxFlash_dFlashTableEepLog[i].start = memory[i];
+    sc_board_init();
+    assert(!pwm[0] && pwm[1] == SC_SERVO_CENTER_US / 2);
+    assert(sc_board_gyro(&gyro) && gyro == 0);
+    imu660ra_gyro_z = 32;
+    assert(sc_board_gyro(&gyro) && gyro == 30);
+    chip = 0;
+    assert(!sc_board_gyro(&gyro));
+    for (i = 0; i < 25; i++) {
+        stm += 12000;
+        rx = i == 0 ? 15 : (i == 1 ? 128 : 0);
+        sc_rc_isr();
+    }
+    assert(sc_board_rc().valid && sc_board_rc().ch[0] == 128);
+    sc_board_drive(2, 1.1f, 1);
+    assert(pwm[0] == SC_MAX_DUTY && pwm[1] == (SC_SERVO_CENTER_US + SC_SERVO_RANGE_US) / 2);
+    for (i = 0; i < SC_CONTROL_TIMEOUT_MS; i++) sc_tick_isr();
+    assert(!pwm[0]);
+    sc_board_drive(1, 1, 0);
+    assert(!pwm[0] && pwm[1] == SC_SERVO_CENTER_US / 2);
+    sc_board_drive(.2f, -1.1f, 1);
+    assert(dir != SC_MOTOR_DIR && pwm[0] == SC_REVERSE_DUTY && flips == 1);
+    sc_board_drive(0, -.5f, 1);
+    assert(pwm[0] == SC_REVERSE_DUTY / 2 && flips == 1);
+    sc_board_drive(0, 1, 1);
+    assert(pwm[0] == 0 && flips == 1); /* defensive cut on unexpected live DIR change */
+    sc_board_drive(0, 0, 0);
+    assert(pwm[0] == 0 && dir != SC_MOTOR_DIR);
+    for (i = 0; i < SC_DIRECTION_PAUSE_MS; i++) sc_tick_isr();
+    sc_board_drive(0, .5f, 1);
+    assert(dir == SC_MOTOR_DIR && pwm[0] == SC_MAX_DUTY / 2 && flips == 2);
+    sc_board_drive(0, 0, 0);
+    sc_display_line(1, "RC READY");
+
+    sc_route_reset(&r);
+    assert(!sc_store_load(&restored) && !sc_store_save(&r));
+    sc_route_add(&r, 0, 0, 0, 0, 0);
+    sc_route_add(&r, 100, 0, 0, .5f, 1);
+    sc_route_add(&r, 200, 0, 0, 0, 0);
+    memory[SC_ROUTE_SLOT_A][1] = 0xdeadbeefu;
+    assert(!sc_store_save(&r) && !writes && memory[SC_ROUTE_SLOT_A][1] == 0xdeadbeefu);
+    memory[SC_ROUTE_SLOT_A][1] = 0;
+    memory[SC_ROUTE_SLOT_A][0] = 42;
+    assert(!sc_store_save(&r) && !writes);
+    memory[SC_ROUTE_SLOT_A][0] = 0;
+    /* The old forward format must load correctly and remain a usable fallback. */
+    r.version = 2;
+    r.p[1].power = SC_MARK_BIT | 95;
+    assert(sc_store_save(&r) && r.sequence == 1);
+    assert(sc_store_load(&restored) && sc_point_throttle(&restored, &restored.p[1]) > .94f);
+    sc_route_reset(&r);
+    sc_route_add(&r, 0, 0, 0, 0, 0);
+    sc_route_add(&r, 100, 0, 0, -.5f, 1);
+    sc_route_add(&r, 200, 0, 0, 0, 0);
+    r.p[1].steer = -33;
+    assert(sc_store_save(&r) && r.sequence == 2);
+    assert(sc_store_load(&restored) && restored.sequence == 2 && restored.p[1].steer == -33);
+    assert(sc_point_throttle(&restored, &restored.p[1]) < -.49f && restored.marks == 1);
+    r.p[1].steer = 12;
+    corrupt = 1;
+    assert(!sc_store_save(&r) && r.p[1].steer == 12);
+    assert(sc_store_load(&restored) && restored.sequence == 2 && restored.p[1].steer == -33);
+    assert(writes == 3);
+    puts("PASS: board adapter, SBUS ISR, IMU fault, PWM watchdog, foreign-page guard, dual-slot rollback");
+    return 0;
+}
